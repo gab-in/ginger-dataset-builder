@@ -39,6 +39,8 @@ Uso:
 """
 
 import os
+# Garante que deno está no PATH
+os.environ["PATH"] = os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", "")
 import csv
 import subprocess
 import cv2
@@ -46,6 +48,7 @@ import numpy as np
 from deepface import DeepFace
 from youtubesearchpython import VideosSearch
 import time
+import dlib
 
 # ======================= CONFIGURAÇÕES =======================
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -76,7 +79,7 @@ ANNOTATION_FILE = os.path.join(SCRIPT_DIR, "annotations.csv")
 # Extração de frames
 FRAME_INTERVAL = 10           # analisa 1 frame a cada N frames (reduz processamento)
 MAX_EXTRACTION_SECONDS = 120  # processa apenas os primeiros N segundos do vídeo (evitar vídeos longos)
-MIN_FACE_SIZE = (40, 40)     # tamanho mínimo do face bbox detectado
+
 
 # Face detection (OpenCV Haar Cascade)
 FACE_CASCADE_PATH = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -89,7 +92,7 @@ MIN_MEAN_SAT = 50             # saturação média mínima na região (descarta 
 MIN_MEAN_VAL = 50             # brilho médio mínimo na região (descarta sombras profundas)
 
 # Salvar non-ruivos também?
-SAVE_NON_REDHEAD = False
+SAVE_NON_REDHEAD = True
 
 # DeepFace config
 DEEPFACE_ENFORCE = False     # enforce_detection para DeepFace (False evita lançar erros se pequena face)
@@ -130,9 +133,22 @@ def load_processed_links():
 def search_youtube_videos(query, limit=1):
     """Busca vídeos do YouTube usando youtube-search-python"""
     try:
-        search = VideosSearch(query, limit=limit)
-        results = search.result()
-        return [(video['title'], video['link']) for video in results.get('result', [])]
+        cmd = [
+            "yt-dlp",
+            "--cookies", os.path.join(SCRIPT_DIR, "cookies.txt"),
+            f"ytsearch{limit}:{query}",
+            "--get-id",
+            "--no-playlist",
+            "--quiet"
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        # Debugs temporarios para captar erros durante a busca
+        print("[DEBUG stdout]", result.stdout)
+        print("[DEBUG stderr]", result.stderr)
+        print("[DEBUG returncode]", result.returncode)
+        ids = [line.strip() for line in result.stdout.strip().split("\n") if line.strip()]
+        
+        return [(vid_id, f"https://www.youtube.com/watch?v={vid_id}") for vid_id in ids]
     except Exception as e:
         print(f"[search_youtube_videos] erro na busca '{query}': {e}")
         return []
@@ -147,15 +163,16 @@ def download_video(url, output_dir):
         video_id = url.split("v=")[-1].split("&")[0]
         output_template = os.path.join(output_dir, f"{video_id}.mp4")
         cmd = [
-            "yt-dlp",
-            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "--merge-output-format", "mp4",
-            "--no-split-chapters",
-            "--no-keep-video",
-            "-o", output_template,
-            "--no-playlist",
-            url
-        ]
+                "yt-dlp",
+                "--cookies", os.path.join(SCRIPT_DIR, "cookies.txt"),
+                "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "--merge-output-format", "mp4",
+                "--no-split-chapters",
+                "--no-keep-video",
+                "-o", output_template,
+                "--no-playlist",
+                url
+            ]
         subprocess.run(cmd, capture_output=True, text=True, check=True)
         if os.path.exists(output_template):
             print(f"[download_video] Vídeo salvo em: {output_template}")
@@ -176,6 +193,44 @@ def get_next_image_index(output_dir):
         if name.isdigit():
             indices.append(int(name))
     return max(indices, default=0) + 1
+
+# N------------------ CORREÇÃO DE COLORAÇÃO ------------------
+def normalize_illumination(img_bgr):
+    # Pré processamento de Gray World - Correção de coloração geral da imagem
+    img_float = img_bgr.astype(np.float32)
+    
+    # Calcula a média de cada canal BGR
+    mean = img_float.mean(axis=(0, 1))
+
+    # Calcula a média geral
+    scale = mean.mean() / (mean + 1e-6)
+
+    # Multiplica cada pixel pelo seu fator
+    img_gw = np.clip(img_float * scale, 0, 255).astype(np.uint8)
+
+    # Pré processamento de CLAHE (Constrast Limited Adaptive Histogram Equalization) - Correção de constraste
+    # Converte para LAB
+    lab = cv2.cvtColor(img_gw, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+
+    # Aplica CLAHE só no canal L (luminosidade)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_norm = clahe.apply(l)
+
+    # Reconstrói a imagem
+    lab_norm = cv2.merge([l_norm, a, b])
+
+    return cv2.cvtColor(lab_norm, cv2.COLOR_LAB2BGR)
+
+def apply_clahe_on_region(region_bgr):
+    # CLAHE só na região
+    lab = cv2.cvtColor(region_bgr, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_norm = clahe.apply(l)
+    lab_norm = cv2.merge([l_norm, a, b])
+    return cv2.cvtColor(lab_norm, cv2.COLOR_LAB2BGR)
+# ------------------------------------------------------------------------------
 
 # ------------------ CLASSIFICADOR RUIVO (HSV multirregional) ------------------
 def is_redhead(image_bgr, face_coords):
@@ -227,7 +282,8 @@ def is_redhead(image_bgr, face_coords):
         if region is None or region.size == 0:
             continue
 
-        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+        region_norm = apply_clahe_on_region(region)  # Gray World (cor) + CLAHE (luminosidade)
+        hsv = cv2.cvtColor(region_norm, cv2.COLOR_BGR2HSV)
 
         # máscaras para faixas que capturam tons ruivos/laranja/marrom-avermelhado
         mask1 = cv2.inRange(hsv, np.array([0, 60, 60]), np.array([15, 255, 255]))    # vermelho-alaranjado
@@ -271,7 +327,7 @@ def extract_and_classify_faces(video_path, video_id, output_dir, interval_frames
         print(f"[extract_and_classify_faces] Erro ao abrir: {video_path}")
         return 0
 
-    face_cascade = cv2.CascadeClassifier(FACE_CASCADE_PATH)
+    cnn_face_detector = dlib.cnn_face_detection_model_v1("mmod_human_face_detector.dat")
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     max_frames = int(fps * max_seconds)
     saved_faces = 0
@@ -292,13 +348,19 @@ def extract_and_classify_faces(video_path, video_id, output_dir, interval_frames
             continue
 
         try:
-            # equalizar contraste em gray para melhorar detecção de faces
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            gray = cv2.equalizeHist(gray)
+            # cnn pre treinada do dlib processa em rgb
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-            faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=MIN_FACE_SIZE)
+            # rgb contém a imagem
+            # a cnn tenta então dectar faces, o upsampling está desativado (evita pegar faces pequenas)
+            faces = cnn_face_detector(rgb, 0)
 
-            for (x, y, w, h) in faces:
+            for d in faces:
+                # Extrair coordenadas do Dlib, normalizar para o formato do OpenCV
+                x, y = d.rect.left(), d.rect.top()
+                w = d.rect.right() - d.rect.left()
+                h = d.rect.bottom() - d.rect.top()
+
                 # Expandir bbox para incluir cabelo (configurável)
                 pad_w = int(0.2 * w)
                 pad_h_top = int(0.6 * h)   # sobe mais para capturar cabelo
