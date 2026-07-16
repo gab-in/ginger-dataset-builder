@@ -3,28 +3,31 @@ YOUTUBE REDHEAD FACE EXTRACTION PIPELINE (VERSÃO COMPLETA)
 
 Implementado por: Rodrigo e Gabriel
 Objetivo:
-    Automatizar a construção de um dataset de FACES DE PESSOAS COM CABELO RUIVO (redhead).
-    - Busca vídeos no YouTube por queries relacionadas a ruivos
-    - Baixa os vídeos
-    - Percorre frames (intervalo configurável)
-    - Detecta rostos (Haar Cascade do OpenCV)
-    - Expande bounding box para cobrir região do cabelo
-    - Classifica cabelo ruivo usando análise HSV multirregional (faixas expandidas)
-    - Caso seja ruivo, salva o rosto recortado e registra metadados com DeepFace
+     Automatizar a construção de um dataset de FACES DE PESSOAS COM CABELO RUIVO (redhead).
+    - Busca vídeos no YouTube por queries relacionadas a ruivos, via YouTube Data API v3
+    - Recupera a thumbnail oficial (resolução "high") de cada vídeo encontrado
+    - Detecta rostos na thumbnail usando o modelo CNN pré-treinado do Dlib
+    - Expande a bounding box do rosto para cobrir a região do cabelo
+    - Aplica pré-processamento de cor (Gray World, na imagem inteira) e contraste
+      (CLAHE, por região) antes da classificação
+    - Classifica cabelo ruivo usando análise HSV multirregional (3 regiões: acima
+      da testa, lateral esquerda, lateral direita; múltiplas faixas de matiz)
+    - Caso classificado como ruivo, salva o recorte do rosto no dataset;
+      opcionalmente salva também recortes não-ruivos como classe negativa
 
 Dependências (requirements.txt):
-    yt-dlp
     opencv-python
-    deepface
-    youtube-search-python
-    tensorflow
     numpy
+    dlib
+    google-api-python-client
+    python-dotenv
+    Pillow
+    requests
 
 Estrutura de saída:
     ./videos/                # vídeos baixados
     ./faces/redhead/         # rostos classificados como ruivo (dataset)
     ./faces/non_redhead/     # (opcional) rostos NÃO ruivos
-    annotations.csv          # metadados por face salva
     processed_links.txt      # histórico de URLs processadas
 
 Observações / Recomendações:
@@ -39,16 +42,16 @@ Uso:
 """
 
 import os
-# Garante que deno está no PATH
-os.environ["PATH"] = os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", "")
-import csv
-import subprocess
 import cv2
 import numpy as np
-from deepface import DeepFace
-from youtubesearchpython import VideosSearch
 import time
 import dlib
+import googleapiclient.discovery
+from PIL import Image
+import requests
+from dotenv import load_dotenv
+load_dotenv()
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"  # força CPU para TensorFlow/DeepFace
 
 # ======================= CONFIGURAÇÕES =======================
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -65,24 +68,27 @@ SEARCH_QUERIES = [
     "celebridades ruivas",
     "atores ruivos famosos",
     "atriz ruiva entrevista",
+    "podcast pessoa ruiva",
+    "redhead reaction video",
+    "ruivo stand up comedy",
+    "ginger hair vlog daily",
+    "ruiva maquiagem tutorial",
+    "redhead youtuber talking",
+    "natural redhead interview podcast",
+    "redhead makeup grwm",              
+    "redhead gym",              
+    "ruivo academia",
 ]
-MAX_VIDEOS_PER_QUERY = 1  # quantos vídeos baixar por query (ajuste conforme quiser)
+MAX_VIDEOS_PER_QUERY = 50  # quantos vídeos baixar por query (ajuste conforme quiser)
 
 # Download e paths
-SAVE_DIR = os.path.join(SCRIPT_DIR, "videos")          # vídeos baixados
 FACES_DIR = os.path.join(SCRIPT_DIR, "faces")          # pasta principal de faces
 REDHEAD_DIR = os.path.join(FACES_DIR, "redhead")       # rostos ruivos (dataset alvo)
 NON_REDHEAD_DIR = os.path.join(FACES_DIR, "non_redhead") # opcional: rostos não-ruivos
 PROCESSED_LINKS_FILE = os.path.join(SCRIPT_DIR, "processed_links.txt")
-ANNOTATION_FILE = os.path.join(SCRIPT_DIR, "annotations.csv")
 
-# Extração de frames
-FRAME_INTERVAL = 10           # analisa 1 frame a cada N frames (reduz processamento)
-MAX_EXTRACTION_SECONDS = 120  # processa apenas os primeiros N segundos do vídeo (evitar vídeos longos)
-
-
-# Face detection (OpenCV Haar Cascade)
-FACE_CASCADE_PATH = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+# Face detection (Dlib's CNN pre trained model)
+CNN_FACE_DETECTOR = dlib.cnn_face_detection_model_v1("mmod_human_face_detector.dat")
 
 # Classificador ruivo (HSV) - parâmetros (tuneáveis)
 REQUIRED_VALID_REGIONS = 3      # número mínimo de regiões que devem indicar ruivo
@@ -91,29 +97,27 @@ MIN_REGION_RATIO = 0.45       # mín imo de pixels ruivos por região para consi
 MIN_MEAN_SAT = 50             # saturação média mínima na região (descarta tons apagados)
 MIN_MEAN_VAL = 50             # brilho médio mínimo na região (descarta sombras profundas)
 
+# Qualidade das imagens
+MIN_WIDTH = 150
+MIN_HEIGHT = 150
+
 # Salvar non-ruivos também?
 SAVE_NON_REDHEAD = True
 
-# DeepFace config
-DEEPFACE_ENFORCE = False     # enforce_detection para DeepFace (False evita lançar erros se pequena face)
-DEEPFACE_BACKEND = "opencv"
-
 # Outros
 IMAGE_QUALITY = 90  # qualidade JPEG ao salvar
+
+# Chave da Google Data API. **** REMOVER ANTES DE PUBLICAR O CODIGO ****
+API_KEY = os.environ["API_KEY"]
 # ============================================================
 
 def setup_environment():
     """Cria diretórios e arquivos necessários"""
-    os.makedirs(SAVE_DIR, exist_ok=True)
     os.makedirs(FACES_DIR, exist_ok=True)
     os.makedirs(REDHEAD_DIR, exist_ok=True)
     if SAVE_NON_REDHEAD:
         os.makedirs(NON_REDHEAD_DIR, exist_ok=True)
-    # CSV de anotações
-    if not os.path.exists(ANNOTATION_FILE):
-        with open(ANNOTATION_FILE, "w", newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(["filename", "video_id", "race", "age", "gender", "emotion", "timestamp_s", "hair_color", "source_video"])
+    
     # processed links
     if not os.path.exists(PROCESSED_LINKS_FILE):
         open(PROCESSED_LINKS_FILE, "w", encoding='utf-8').close()
@@ -130,59 +134,20 @@ def load_processed_links():
             return set(line.strip() for line in f if line.strip())
     return set()
 
-def search_youtube_videos(query, limit=1):
-    """Busca vídeos do YouTube usando youtube-search-python"""
+def search_youtube_videos(query, youtube):
+    """Busca vídeos do YouTube usando YouTube Data API v3"""
     try:
-        cmd = [
-            "yt-dlp",
-            "--cookies", os.path.join(SCRIPT_DIR, "cookies.txt"),
-            f"ytsearch{limit}:{query}",
-            "--get-id",
-            "--no-playlist",
-            "--quiet"
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        # Debugs temporarios para captar erros durante a busca
-        print("[DEBUG stdout]", result.stdout)
-        print("[DEBUG stderr]", result.stderr)
-        print("[DEBUG returncode]", result.returncode)
-        ids = [line.strip() for line in result.stdout.strip().split("\n") if line.strip()]
-        
-        return [(vid_id, f"https://www.youtube.com/watch?v={vid_id}") for vid_id in ids]
+        request = youtube.search().list(
+            part="snippet",
+            maxResults=MAX_VIDEOS_PER_QUERY,
+            q=query
+        )
+
+        return request.execute()
+    
     except Exception as e:
         print(f"[search_youtube_videos] erro na busca '{query}': {e}")
-        return []
-
-def download_video(url, output_dir):
-    """
-    Baixa vídeo com yt-dlp.
-    Retorna (success_bool, caminho_para_arquivo, video_id)
-    """
-    try:
-        # extrair id simples (funciona para URLs padrão)
-        video_id = url.split("v=")[-1].split("&")[0]
-        output_template = os.path.join(output_dir, f"{video_id}.mp4")
-        cmd = [
-                "yt-dlp",
-                "--cookies", os.path.join(SCRIPT_DIR, "cookies.txt"),
-                "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                "--merge-output-format", "mp4",
-                "--no-split-chapters",
-                "--no-keep-video",
-                "-o", output_template,
-                "--no-playlist",
-                url
-            ]
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
-        if os.path.exists(output_template):
-            print(f"[download_video] Vídeo salvo em: {output_template}")
-            return True, output_template, video_id
-        else:
-            print(f"[download_video] Falha: arquivo esperado não foi criado: {output_template}")
-            return False, None, None
-    except Exception as e:
-        print(f"[download_video] Erro ao baixar {url}: {e}")
-        return False, None, None
+        return None
 
 def get_next_image_index(output_dir):
     """Retorna próximo índice numérico para nome de arquivo (00001.jpg, etc.)"""
@@ -194,8 +159,9 @@ def get_next_image_index(output_dir):
             indices.append(int(name))
     return max(indices, default=0) + 1
 
-# N------------------ CORREÇÃO DE COLORAÇÃO ------------------
+# ------------------ CORREÇÃO DE COLORAÇÃO ------------------
 def normalize_illumination(img_bgr):
+    """Apenas correção de balanço de cor (Gray World)"""
     # Pré processamento de Gray World - Correção de coloração geral da imagem
     img_float = img_bgr.astype(np.float32)
     
@@ -208,21 +174,10 @@ def normalize_illumination(img_bgr):
     # Multiplica cada pixel pelo seu fator
     img_gw = np.clip(img_float * scale, 0, 255).astype(np.uint8)
 
-    # Pré processamento de CLAHE (Constrast Limited Adaptive Histogram Equalization) - Correção de constraste
-    # Converte para LAB
-    lab = cv2.cvtColor(img_gw, cv2.COLOR_BGR2LAB)
-    l, a, b = cv2.split(lab)
-
-    # Aplica CLAHE só no canal L (luminosidade)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    l_norm = clahe.apply(l)
-
-    # Reconstrói a imagem
-    lab_norm = cv2.merge([l_norm, a, b])
-
-    return cv2.cvtColor(lab_norm, cv2.COLOR_LAB2BGR)
+    return img_gw
 
 def apply_clahe_on_region(region_bgr):
+    """Apenas contraste local (CLAHE)"""
     # CLAHE só na região
     lab = cv2.cvtColor(region_bgr, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
@@ -316,132 +271,109 @@ def is_redhead(image_bgr, face_coords):
     return (valid_regions >= REQUIRED_VALID_REGIONS) and (combined_ratio > REQUIRED_RATIO)
 # ------------------------------------------------------------------------------
 
-def extract_and_classify_faces(video_path, video_id, output_dir, interval_frames=FRAME_INTERVAL, max_seconds=MAX_EXTRACTION_SECONDS):
+# ------------------ CALCULO DE RESOLUÇÃO ------------------
+
+def is_acceptable(img):
+    """Verifica se a imagem tem resolução mínima ou se deve ser descartada"""
+    if img is None:
+        return False
+    
+    width = img.shape[1]
+    heigth = img.shape[0]
+    if width < MIN_WIDTH or heigth < MIN_HEIGHT:
+        return False
+    
+    return True
+# ------------------------------------------------------------------------------
+
+def extract_and_classify_faces(thumbnail, link):
     """
     Percorre o vídeo, detecta faces e salva aqueles classificados como ruivos.
     Retorna quantidade de faces salvas.
     """
-    print(f"[extract_and_classify_faces] Iniciando processamento: {video_path}")
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        print(f"[extract_and_classify_faces] Erro ao abrir: {video_path}")
-        return 0
+    print(f"[extract_and_classify_faces] Iniciando processamento: {link}")
 
-    cnn_face_detector = dlib.cnn_face_detection_model_v1("mmod_human_face_detector.dat")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    max_frames = int(fps * max_seconds)
+    try:
+        image = Image.open(requests.get(thumbnail["high"]["url"], stream=True).raw)
+    except Exception as e:
+        print(f"[extract_and_classify_faces] Erro ao abrir: {link} - {e}")
+        return 0
+    
+    # usado para detecção (Dlib espera RGB)
+    frame_rgb = np.array(image.convert("RGB"))   
+    # usado para salvar (cv2.imwrite espera BGR)
+    frame_bgr = normalize_illumination(cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)) # faz-se pre procesamneto de gray world
+
     saved_faces = 0
     img_index = get_next_image_index(REDHEAD_DIR)
 
-    frame_count = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        # a cnn tenta então dectar faces, o upsampling está desativado (evita pegar faces pequenas)
+        faces = CNN_FACE_DETECTOR(frame_rgb, 0)
 
-        frame_count += 1
-        if frame_count > max_frames:
-            break
+        for d in faces:
+            # Extrair coordenadas do Dlib, normalizar para o formato do OpenCV
+            x, y = d.rect.left(), d.rect.top()
+            w = d.rect.right() - d.rect.left()
+            h = d.rect.bottom() - d.rect.top()
 
-        # processar apenas frames no intervalo desejado
-        if frame_count % interval_frames != 0:
-            continue
+            # Garante que a bbox não saia dos limites do frame antes de recortar
+            x0, y0 = max(x, 0), max(y, 0)
+            x_end, y_end = min(x + w, frame_bgr.shape[1]), min(y + h, frame_bgr.shape[0])
+            face_crop = frame_bgr[y0:y_end, x0:x_end]
 
-        try:
-            # cnn pre treinada do dlib processa em rgb
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            # Verifica se a imagem tem pixels o suficiente e/ou não está borrada
+            if not is_acceptable(face_crop):
+                continue
 
-            # rgb contém a imagem
-            # a cnn tenta então dectar faces, o upsampling está desativado (evita pegar faces pequenas)
-            faces = cnn_face_detector(rgb, 0)
+            # Expandir bbox para incluir cabelo (configurável)
+            pad_w = int(0.4 * w)
+            pad_h_top = int(1.2 * h)   # sobe mais para capturar cabelo
+            pad_h_bottom = int(0.3 * h)
 
-            for d in faces:
-                # Extrair coordenadas do Dlib, normalizar para o formato do OpenCV
-                x, y = d.rect.left(), d.rect.top()
-                w = d.rect.right() - d.rect.left()
-                h = d.rect.bottom() - d.rect.top()
+            x1 = max(x - pad_w, 0)
+            y1 = max(y - pad_h_top, 0)
+            x2 = min(x + w + pad_w, frame_bgr.shape[1])
+            y2 = min(y + h + pad_h_bottom, frame_bgr.shape[0])
 
-                # Expandir bbox para incluir cabelo (configurável)
-                pad_w = int(0.2 * w)
-                pad_h_top = int(0.6 * h)   # sobe mais para capturar cabelo
-                pad_h_bottom = int(0.1 * h)
+            head_region = frame_bgr[y1:y2, x1:x2]  # região contendo rosto + cabelo
 
-                x1 = max(x - pad_w, 0)
-                y1 = max(y - pad_h_top, 0)
-                x2 = min(x + w + pad_w, frame.shape[1])
-                y2 = min(y + h + pad_h_bottom, frame.shape[0])
+            if head_region is None or head_region.size == 0:
+                continue
 
-                head_region = frame[y1:y2, x1:x2]  # região contendo rosto + cabelo
+            # testar ruivo (no head_region) — passamos coordenadas relativas ao rosto original
+            face_coords_relative = (x - x1, y - y1, w, h)  # coordenadas do rosto dentro head_region
+            is_r = is_redhead(head_region, face_coords_relative)
 
-                if head_region is None or head_region.size == 0:
+            if is_r:
+                # recortar o rosto original (apenas o rosto, sem muita margem)
+                face_crop = frame_bgr[y:y+h, x:x+w]
+                if face_crop is None or face_crop.size == 0:
                     continue
 
-                # testar ruivo (no head_region) — passamos coordenadas relativas ao rosto original
-                face_coords_relative = (x - x1, y - y1, w, h)  # coordenadas do rosto dentro head_region
-                is_r = is_redhead(head_region, face_coords_relative)
+                filename = f"{img_index:05d}.jpg"
+                out_path = os.path.join(REDHEAD_DIR, filename)
+                cv2.imwrite(out_path, face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), IMAGE_QUALITY])
 
-                timestamp_s = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+                saved_faces += 1
+                img_index += 1
 
-                if is_r:
-                    # recortar o rosto original (apenas o rosto, sem muita margem)
-                    face_crop = frame[y:y+h, x:x+w]
+            else:
+                # opcional: salvar faces não-ruivas para dataset negativo
+                if SAVE_NON_REDHEAD:
+                    face_crop = frame_bgr[y:y+h, x:x+w]
                     if face_crop is None or face_crop.size == 0:
                         continue
-
-                    filename = f"{img_index:05d}.jpg"
-                    out_path = os.path.join(REDHEAD_DIR, filename)
+                    filename = f"nr_{int(time.time()*1000)}_{np.random.randint(0,9999):04d}.jpg"
+                    out_path = os.path.join(NON_REDHEAD_DIR, filename)
                     cv2.imwrite(out_path, face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), IMAGE_QUALITY])
 
-                    # DeepFace analyze (metadados)
-                    try:
-                        results = DeepFace.analyze(
-                            face_crop,
-                            actions=['race', 'age', 'gender', 'emotion'],
-                            enforce_detection=DEEPFACE_ENFORCE,
-                            detector_backend=DEEPFACE_BACKEND
-                        )
-                        # DeepFace.analyze pode retornar dict ou lista (varia por versão); tratar ambos
-                        if isinstance(results, list) and len(results) > 0:
-                            res = results[0]
-                        elif isinstance(results, dict):
-                            res = results
-                        else:
-                            res = {}
-                    except Exception as e:
-                        # se DeepFace falhar, ainda salvamos a face mas registramos campos vazios
-                        print(f"[DeepFace] erro na análise: {e}")
-                        res = {}
-
-                    race = res.get('dominant_race', '')
-                    age = res.get('age', '')
-                    gender = res.get('gender', '')
-                    emotion = res.get('dominant_emotion', '')
-
-                    # gravar anotação
-                    with open(ANNOTATION_FILE, "a", newline='', encoding='utf-8') as f:
-                        writer = csv.writer(f)
-                        writer.writerow([filename, video_id, race, age, gender, emotion, f"{timestamp_s:.2f}", "redhead", os.path.basename(video_path)])
-
-                    saved_faces += 1
-                    img_index += 1
-
-                else:
-                    # opcional: salvar faces não-ruivas para dataset negativo
-                    if SAVE_NON_REDHEAD:
-                        face_crop = frame[y:y+h, x:x+w]
-                        if face_crop is None or face_crop.size == 0:
-                            continue
-                        filename = f"nr_{int(time.time()*1000)}_{np.random.randint(0,9999):04d}.jpg"
-                        out_path = os.path.join(NON_REDHEAD_DIR, filename)
-                        cv2.imwrite(out_path, face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), IMAGE_QUALITY])
-
             # fim loop faces
-        except Exception as e:
-            print(f"[extract_and_classify_faces] erro no frame {frame_count}: {e}")
-            continue
+    except Exception as e:
+        print(f"[extract_and_classify_faces] erro de processamento de imagem: {link}: {e}")
+        return 0
 
-    cap.release()
-    print(f"[extract_and_classify_faces] finalizado {os.path.basename(video_path)} — salvos {saved_faces} faces ruivas")
+    print(f"[extract_and_classify_faces] finalizado {os.path.basename(link)} — salvos {saved_faces} faces ruivas")
     return saved_faces
 
 def main():
@@ -451,30 +383,39 @@ def main():
     processed_links = load_processed_links()
     total_saved = 0
 
+    # cria o cliente da YouTube Data API v3
+    api_service_name = "youtube"
+    api_version = "v3"
+    youtube = googleapiclient.discovery.build(api_service_name, api_version, developerKey=API_KEY)
+
     for query in SEARCH_QUERIES:
         print(f"\n[main] Buscando por: '{query}'")
-        videos = search_youtube_videos(query, limit=MAX_VIDEOS_PER_QUERY)
-        if not videos:
+
+        response = search_youtube_videos(query, youtube)
+
+        if not response or "items" not in response:
             print(f"[main] Nenhum vídeo encontrado para '{query}'")
             continue
 
-        for title, link in videos:
+        for item in response["items"]: 
             try:
-                print(f"\n[main] Video: {title}")
+                link = item["id"]["videoId"]
+                print(f"\n[main] Video: {item['snippet']['title']}")
                 print(f"[main] URL: {link}")
 
                 if link in processed_links:
                     print("[main] Vídeo já processado — pulando")
                     continue
 
-                success, video_path, video_id = download_video(link, SAVE_DIR)
-                if not success:
-                    print("[main] Falha no download — pular vídeo")
-                    save_processed_link(link)  # opcional: marcar para evitar laços repetidos
+                thumbnail = item["snippet"]["thumbnails"]
+                if "high" not in thumbnail:
+                    print("[main] Sem thumbnail em resolução suficiente — pular vídeo")
+                    save_processed_link(link)
                     continue
 
                 # processar e salvar faces ruivas
-                faces_saved = extract_and_classify_faces(video_path, video_id, REDHEAD_DIR, interval_frames=FRAME_INTERVAL, max_seconds=MAX_EXTRACTION_SECONDS)
+                # vamos ter que mudar a função para mandar a thumb
+                faces_saved = extract_and_classify_faces(thumbnail, link)
                 total_saved += faces_saved
 
                 # marcar link como processado
@@ -482,7 +423,7 @@ def main():
                 processed_links.add(link)
 
             except Exception as e:
-                print(f"[main] erro processando vídeo '{title}': {e}")
+                print(f"[main] erro processando vídeo '{item["snippet"]["title"]}': {e}")
                 continue
 
     print(f"\n=== Pipeline concluído: total de faces ruivas salvas = {total_saved} ===")
